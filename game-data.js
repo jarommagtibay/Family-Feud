@@ -6,6 +6,7 @@ window.FF_DATA = (function () {
        Each answer is [text, points]. Points are multiplied by "mult".
        ===================================================================== */
     var CONFIG = {
+        roomId: 'asean-feud-2026', // shared room ID (override with ?room=...)
         groupNames: ['Group 1', 'Group 2', 'Group 3', 'Group 4', 'Group 5'],
         hostPin: '2026',        // PIN required to open the Host screen
         groupPins: ['1011', '2022', '3033', '4044', '5055'], // default PIN per group leader

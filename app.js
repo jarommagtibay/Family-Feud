@@ -10,10 +10,9 @@
     var KEY = 'ff5.state', PINS_KEY = 'ff5.pins', BUZZ = 'ff5.buzz', JOIN = 'ff5.join', JRES = 'ff5.jres', MUTE = 'ff5.mute';
 
     var qs = new URLSearchParams(location.search || '');
-    var roomParam = (qs.get('room') || 'main').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 16) || 'main';
-    var rawHost = (location.hostname || 'local').toLowerCase().replace(/^www\./, '');
-    var siteKey = rawHost.replace(/[^a-z0-9]/g, '').slice(0, 20) || 'local';
-    var HOST_PEER_ID = 'ff5-' + siteKey + '-' + roomParam;
+    var baseRoom = (CONFIG.roomId || 'asean-feud-2026').toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 24) || 'asean-feud-2026';
+    var roomParam = (qs.get('room') || baseRoom).toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 24) || baseRoom;
+    var HOST_PEER_ID = 'ff5-' + roomParam;
 
     var hashRole = (location.hash || '').replace('#', '').toLowerCase();
     var gm = /^g([1-5])$/.exec(hashRole);
@@ -113,7 +112,7 @@
     /* ---------------- state ---------------- */
     function newState(names) {
         return {
-            v: Date.now(), stage: 'lobby', part: -1,
+            v: role === 'host' ? Date.now() : 0, stage: 'lobby', part: -1,
             names: (names || CONFIG.groupNames).slice(),
             counts: [0, 0, 0, 0, 0],
             scores: [0, 0, 0, 0, 0], roundPts: [0, 0, 0, 0, 0],
@@ -210,7 +209,7 @@
         toastTimer = setTimeout(function () { toastEl.classList.remove('show'); }, 2200);
     }
 
-    /* ---------------- messaging (MQTT-over-WSS + PeerJS + BroadcastChannel/localStorage) ---------------- */
+    /* ---------------- messaging (HTTPS /api/sync + multi-broker MQTT + PeerJS + BroadcastChannel) ---------------- */
     var bc = ('BroadcastChannel' in window) ? new BroadcastChannel('ff5') : null;
     var seen = {};
     var seenJoin = {};
@@ -220,22 +219,54 @@
     var hostConns = {};    // host: peerId -> DataConnection
     var playerConn = null; // player: DataConnection to host
 
-    var MQTT_BROKERS = ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt'];
+    var apiReady = false;
+    var apiDisabled = false;
+    var apiPollTimer = null;
+    var apiBusy = false;
+
+    function apiPost(payload) {
+        if (apiDisabled || location.protocol === 'file:') return;
+        try {
+            fetch('/api/sync', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+                keepalive: true
+            }).catch(function () { });
+        } catch (e) { }
+    }
+
+    var MQTT_BROKERS = [
+        'wss://broker.emqx.io:8084/mqtt',
+        'wss://broker.hivemq.com:8884/mqtt',
+        'wss://test.mosquitto.org:8081/mqtt'
+    ];
     var MQTT_BASE = 'ff5/' + HOST_PEER_ID;
     var T_TOHOST = MQTT_BASE + '/tohost';
     var T_BCAST = MQTT_BASE + '/bcast';
     var T_TOPLAYER = MQTT_BASE + '/p/';
-    var mqttClient = null;
-    var mqttReady = false;
-    var mqttIdx = 0;
-    var mqttFailTimer = null;
+    var mqttConns = [];
+
+    function isMqttReady() {
+        for (var i = 0; i < mqttConns.length; i++) {
+            if (mqttConns[i] && mqttConns[i].ready) return true;
+        }
+        return false;
+    }
 
     function mqttPublish(topic, obj) {
-        if (!mqttClient || !mqttReady) return false;
-        try {
-            mqttClient.publish(topic, JSON.stringify(obj), { qos: 0, retain: false });
-            return true;
-        } catch (e) { return false; }
+        var sent = false;
+        var raw = JSON.stringify(obj);
+        for (var i = 0; i < mqttConns.length; i++) {
+            var entry = mqttConns[i];
+            if (entry && entry.ready && entry.client) {
+                try {
+                    entry.client.publish(topic, raw, { qos: 0, retain: false });
+                    sent = true;
+                } catch (e) { }
+            }
+        }
+        return sent;
     }
 
     function publicState() {
@@ -260,10 +291,15 @@
         var msg = { t: 'state', s: ps };
         if (bc) bc.postMessage(msg);
         sendToAllPlayers(msg);
+        if (apiReady) apiPost({ room: roomParam, action: 'bcast', state: ps });
     }
 
     function sendToHost(msg, localKey) {
         var sent = false;
+        if (apiReady) {
+            apiPost({ room: roomParam, action: 'tohost', msg: msg });
+            sent = true;
+        }
         if (mqttPublish(T_TOHOST, msg)) sent = true;
         if (playerConn && playerConn.open) {
             try { playerConn.send(msg); sent = true; } catch (e) { }
@@ -394,6 +430,7 @@
             roster[g] = roster[g].filter(function (p) { return p.id !== pid; });
         }
         sendToAllPlayers({ t: 'kicked', to: pid });
+        if (apiReady) apiPost({ room: roomParam, action: 'reply', to: pid, msg: { t: 'kicked', to: pid } });
         if (bc) bc.postMessage({ t: 'kicked', to: pid });
         broadcast();
         render();
@@ -477,7 +514,7 @@
             if (m.s) {
                 if (Array.isArray(m.s.names)) lobbyNames = m.s.names;
                 if (Array.isArray(m.s.counts)) lobbyCounts = m.s.counts;
-                if (joined && m.s.v >= state.v) {
+                if (joined && m.s.v > state.v) {
                     state = m.s;
                     afterState();
                 } else if (!joined && !updateJoinButtonsInPlace()) {
@@ -511,73 +548,114 @@
         } catch (err) { }
     });
 
-    function startMqtt() {
-        if (typeof mqtt === 'undefined' || mqttClient) return;
+    function pollApi() {
+        if (apiDisabled || apiBusy || location.protocol === 'file:') return;
         if (role === 'host' && !hostAuthed) return;
-        var url = MQTT_BROKERS[mqttIdx % MQTT_BROKERS.length];
-        try {
-            mqttClient = mqtt.connect(url, {
-                clientId: 'ff5-' + (role === 'host' ? 'h-' : 'p-') + uid(),
-                clean: true,
-                reconnectPeriod: 3000,
-                connectTimeout: 6000,
-                keepalive: 25
-            });
-        } catch (e) {
-            mqttClient = null;
-            return;
-        }
-        clearTimeout(mqttFailTimer);
-        mqttFailTimer = setTimeout(function () {
-            if (!mqttReady && mqttClient) {
-                try { mqttClient.end(true); } catch (e) { }
-                mqttClient = null;
-                mqttIdx = (mqttIdx + 1) % MQTT_BROKERS.length;
-                startMqtt();
-            }
-        }, 7000);
-
-        mqttClient.on('connect', function () {
-            clearTimeout(mqttFailTimer);
-            mqttReady = true;
-            if (role === 'host') {
-                mqttClient.subscribe(T_TOHOST);
-                mqttPublish(T_BCAST, { t: 'hello', names: state.names, counts: memberCounts() });
-                mqttPublish(T_BCAST, { t: 'state', s: publicState() });
-            } else if (role === 'player') {
-                mqttClient.subscribe(T_BCAST);
-                mqttClient.subscribe(T_TOPLAYER + myPlayerId);
-                mqttPublish(T_TOHOST, { t: 'ping_hello', playerId: myPlayerId });
-                if ((pendingJoin || (savedPlayer && !joined)) && me >= 0 && myName && myPin) {
-                    flushJoin();
+        apiBusy = true;
+        var url = '/api/sync?room=' + encodeURIComponent(roomParam) + '&role=' + role + (role === 'player' ? '&pid=' + encodeURIComponent(myPlayerId) : '');
+        fetch(url, { cache: 'no-store' })
+            .then(function (r) {
+                if (!r.ok) {
+                    if (r.status === 404) { apiDisabled = true; clearInterval(apiPollTimer); }
+                    return null;
                 }
-            }
-            safeRenderStatus();
-        });
+                return r.json();
+            })
+            .then(function (d) {
+                apiBusy = false;
+                if (!d) return;
+                if (d.configured === false) {
+                    apiDisabled = true;
+                    clearInterval(apiPollTimer);
+                    return;
+                }
+                var wasReady = apiReady;
+                apiReady = true;
+                if (!wasReady) {
+                    if (role === 'host') {
+                        apiPost({ room: roomParam, action: 'bcast', state: publicState() });
+                    } else if (role === 'player' && (pendingJoin || (savedPlayer && !joined)) && me >= 0 && myName && myPin) {
+                        flushJoin();
+                    }
+                    safeRenderStatus();
+                }
+                if (role === 'host' && Array.isArray(d.msgs)) {
+                    d.msgs.forEach(function (m) {
+                        onHostMsg(m, function (res) {
+                            var target = res.to || (m && m.playerId) || '';
+                            if (target) apiPost({ room: roomParam, action: 'reply', to: target, msg: res });
+                        });
+                    });
+                } else if (role === 'player') {
+                    if (d.state) onPlayerMsg({ t: 'state', s: d.state });
+                    if (Array.isArray(d.msgs)) d.msgs.forEach(onPlayerMsg);
+                }
+            })
+            .catch(function () { apiBusy = false; });
+    }
 
-        mqttClient.on('message', function (topic, payload) {
-            var data;
-            try { data = JSON.parse(payload.toString()); } catch (e) { return; }
-            if (role === 'host' && topic === T_TOHOST) {
-                onHostMsg(data, function (res) {
-                    var target = res.to || (data && data.playerId) || '';
-                    if (target) mqttPublish(T_TOPLAYER + target, res);
+    function startApiSync() {
+        if (apiDisabled || apiPollTimer || location.protocol === 'file:') return;
+        if (role === 'host' && !hostAuthed) return;
+        pollApi();
+        apiPollTimer = setInterval(pollApi, role === 'host' ? 650 : 1200);
+    }
+
+    function startMqtt() {
+        if (typeof mqtt === 'undefined' || mqttConns.length > 0) return;
+        if (role === 'host' && !hostAuthed) return;
+
+        MQTT_BROKERS.forEach(function (url) {
+            var entry = { url: url, client: null, ready: false };
+            mqttConns.push(entry);
+            try {
+                entry.client = mqtt.connect(url, {
+                    clientId: 'ff5-' + (role === 'host' ? 'h-' : 'p-') + uid(),
+                    clean: true,
+                    reconnectPeriod: 4000,
+                    connectTimeout: 6000,
+                    keepalive: 25
                 });
-            } else if (role === 'player') {
-                onPlayerMsg(data);
+            } catch (e) {
+                return;
             }
-        });
-
-        mqttClient.on('close', function () {
-            mqttReady = false;
-            safeRenderStatus();
-        });
-        mqttClient.on('offline', function () {
-            mqttReady = false;
-            safeRenderStatus();
-        });
-        mqttClient.on('error', function () {
-            mqttReady = false;
+            entry.client.on('connect', function () {
+                entry.ready = true;
+                if (role === 'host') {
+                    entry.client.subscribe(T_TOHOST);
+                    try {
+                        entry.client.publish(T_BCAST, JSON.stringify({ t: 'hello', names: state.names, counts: memberCounts() }));
+                        entry.client.publish(T_BCAST, JSON.stringify({ t: 'state', s: publicState() }));
+                    } catch (e) { }
+                } else if (role === 'player') {
+                    entry.client.subscribe(T_BCAST);
+                    entry.client.subscribe(T_TOPLAYER + myPlayerId);
+                    try {
+                        entry.client.publish(T_TOHOST, JSON.stringify({ t: 'ping_hello', playerId: myPlayerId }));
+                    } catch (e) { }
+                    if ((pendingJoin || (savedPlayer && !joined)) && me >= 0 && myName && myPin) {
+                        flushJoin();
+                    }
+                }
+                safeRenderStatus();
+            });
+            entry.client.on('message', function (topic, payload) {
+                var data;
+                try { data = JSON.parse(payload.toString()); } catch (e) { return; }
+                if (role === 'host' && topic === T_TOHOST) {
+                    onHostMsg(data, function (res) {
+                        var target = res.to || (data && data.playerId) || '';
+                        if (target) {
+                            try { entry.client.publish(T_TOPLAYER + target, JSON.stringify(res)); } catch (e) { }
+                        }
+                    });
+                } else if (role === 'player') {
+                    onPlayerMsg(data);
+                }
+            });
+            entry.client.on('close', function () { entry.ready = false; safeRenderStatus(); });
+            entry.client.on('offline', function () { entry.ready = false; safeRenderStatus(); });
+            entry.client.on('error', function () { entry.ready = false; });
         });
     }
 
@@ -731,7 +809,11 @@
         if (role === 'player' && joined) {
             sendToHost({ t: 'leave', playerId: myPlayerId }, '');
         }
-        if (mqttClient) { try { mqttClient.end(true); } catch (e) { } }
+        for (var i = 0; i < mqttConns.length; i++) {
+            if (mqttConns[i] && mqttConns[i].client) {
+                try { mqttConns[i].client.end(true); } catch (e) { }
+            }
+        }
         if (peer) { try { peer.destroy(); } catch (e) { } }
     });
 
@@ -1075,7 +1157,8 @@
         currentJoinId = uid();
         joinErr = '';
         render();
-        if (!mqttReady) startMqtt();
+        if (!isMqttReady()) startMqtt();
+        if (!apiReady && !apiDisabled) startApiSync();
         if (!(playerConn && playerConn.open)) {
             if (!peer) initPlayerPeer();
             else if (peerReady) connectPlayerToHost();
@@ -1098,12 +1181,12 @@
 
     function netBadgeHtml() {
         if (role === 'host' && hostAuthed) {
-            if (mqttReady || peerReady) return '<span class="net-pill ok">Room online</span>';
+            if (apiReady || isMqttReady() || peerReady) return '<span class="net-pill ok">Room online</span>';
             if (peerErrText) return '<span class="net-pill warn">' + esc(peerErrText) + '</span>';
             return '<span class="net-pill">Connecting...</span>';
         }
         if (role === 'player') {
-            if (mqttReady || (playerConn && playerConn.open)) return '<span class="net-pill ok">Connected</span>';
+            if (apiReady || isMqttReady() || (playerConn && playerConn.open)) return '<span class="net-pill ok">Connected</span>';
             return '<span class="net-pill warn">' + esc(peerErrText || 'Connecting...') + '</span>';
         }
         return '';
@@ -1504,6 +1587,7 @@
                 hostAuthed = true;
                 hostAuthErr = '';
                 sess.set('ff5.hostAuth', '1');
+                startApiSync();
                 startMqtt();
                 initHostPeer();
                 broadcast();
@@ -1592,6 +1676,7 @@
     }, 200);
 
     if (role === 'host' && hostAuthed) {
+        startApiSync();
         startMqtt();
         initHostPeer();
         broadcast();
@@ -1602,6 +1687,7 @@
             if (cached && Array.isArray(cached.counts)) lobbyCounts = cached.counts;
         } catch (e) { }
         if (bc) bc.postMessage({ t: 'ping_hello' });
+        startApiSync();
         startMqtt();
         initPlayerPeer();
         if (savedPlayer && !joined && me >= 0 && myName && myPin && bc) {
