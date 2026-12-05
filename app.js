@@ -11,7 +11,8 @@
 
     var qs = new URLSearchParams(location.search || '');
     var roomParam = (qs.get('room') || 'main').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 16) || 'main';
-    var siteKey = (location.hostname || 'local').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 20) || 'local';
+    var rawHost = (location.hostname || 'local').toLowerCase().replace(/^www\./, '');
+    var siteKey = rawHost.replace(/[^a-z0-9]/g, '').slice(0, 20) || 'local';
     var HOST_PEER_ID = 'ff5-' + siteKey + '-' + roomParam;
 
     var hashRole = (location.hash || '').replace('#', '').toLowerCase();
@@ -96,6 +97,8 @@
     var myPin = savedPlayer && savedPlayer.pin ? String(savedPlayer.pin) : '';
     var joined = false;
     var joinBusy = false;
+    var pendingJoin = false;
+    var currentJoinId = '';
     var joinErr = '';
     var joinTimer = null;
     var lobbyNames = CONFIG.groupNames.slice();
@@ -207,14 +210,33 @@
         toastTimer = setTimeout(function () { toastEl.classList.remove('show'); }, 2200);
     }
 
-    /* ---------------- messaging (PeerJS across devices + BroadcastChannel/localStorage) ---------------- */
+    /* ---------------- messaging (MQTT-over-WSS + PeerJS + BroadcastChannel/localStorage) ---------------- */
     var bc = ('BroadcastChannel' in window) ? new BroadcastChannel('ff5') : null;
     var seen = {};
+    var seenJoin = {};
     var peer = null;
     var peerReady = false;
     var peerErrText = '';
     var hostConns = {};    // host: peerId -> DataConnection
     var playerConn = null; // player: DataConnection to host
+
+    var MQTT_BROKERS = ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt'];
+    var MQTT_BASE = 'ff5/' + HOST_PEER_ID;
+    var T_TOHOST = MQTT_BASE + '/tohost';
+    var T_BCAST = MQTT_BASE + '/bcast';
+    var T_TOPLAYER = MQTT_BASE + '/p/';
+    var mqttClient = null;
+    var mqttReady = false;
+    var mqttIdx = 0;
+    var mqttFailTimer = null;
+
+    function mqttPublish(topic, obj) {
+        if (!mqttClient || !mqttReady) return false;
+        try {
+            mqttClient.publish(topic, JSON.stringify(obj), { qos: 0, retain: false });
+            return true;
+        } catch (e) { return false; }
+    }
 
     function publicState() {
         state.counts = memberCounts();
@@ -228,6 +250,7 @@
                 try { c.send(msg); } catch (e) { }
             }
         });
+        mqttPublish(T_BCAST, msg);
     }
 
     function broadcast() {
@@ -241,6 +264,7 @@
 
     function sendToHost(msg, localKey) {
         var sent = false;
+        if (mqttPublish(T_TOHOST, msg)) sent = true;
         if (playerConn && playerConn.open) {
             try { playerConn.send(msg); sent = true; } catch (e) { }
         }
@@ -260,7 +284,7 @@
             var before = roster[g].length;
             roster[g] = roster[g].filter(function (p) {
                 var connOpen = p.peerId && hostConns[p.peerId] && hostConns[p.peerId].open;
-                return connOpen || (now - p.lastSeen < 25000);
+                return connOpen || (now - p.lastSeen < 35000);
             });
             if (roster[g].length !== before) changed = true;
         }
@@ -268,25 +292,35 @@
             state.counts = memberCounts();
             sendToAllPlayers({ t: 'hello', names: state.names, counts: state.counts });
             if (bc) bc.postMessage({ t: 'hello', names: state.names, counts: state.counts });
-            render();
+            renderSetupSafe();
         }
     }
 
     function handleJoinRequest(m, reply) {
+        var jid = m.id ? String(m.id) : '';
+        if (jid && seenJoin[jid]) {
+            reply(seenJoin[jid]);
+            return;
+        }
         var g = Number(m.g);
         var name = String(m.name || '').trim().slice(0, 24);
         var pin = String(m.pin || '').trim();
         var pid = String(m.playerId || '').trim() || uid();
+        function respond(res) {
+            if (jid) res.joinId = jid;
+            if (jid) seenJoin[jid] = res;
+            reply(res);
+        }
         if (isNaN(g) || g < 0 || g >= N) {
-            reply({ t: 'join_res', to: pid, ok: false, msg: 'Please choose a group.' });
+            respond({ t: 'join_res', to: pid, ok: false, msg: 'Please choose a group.' });
             return;
         }
         if (!name) {
-            reply({ t: 'join_res', to: pid, ok: false, msg: 'Please enter your name.' });
+            respond({ t: 'join_res', to: pid, ok: false, msg: 'Please enter your name.' });
             return;
         }
         if (pin.toLowerCase() !== String(hostPins[g] || '').trim().toLowerCase()) {
-            reply({ t: 'join_res', to: pid, ok: false, msg: 'Wrong PIN for ' + nm(g) + '.' });
+            respond({ t: 'join_res', to: pid, ok: false, msg: 'Wrong PIN for ' + nm(g) + '.' });
             return;
         }
         pruneRoster();
@@ -295,12 +329,12 @@
             roster[i] = roster[i].filter(function (p) { return p.id !== pid; });
         }
         if (roster[g].length >= CONFIG.maxMembersPerGroup) {
-            reply({ t: 'join_res', to: pid, ok: false, msg: nm(g) + ' is full (' + CONFIG.maxMembersPerGroup + '/' + CONFIG.maxMembersPerGroup + ' members).' });
+            respond({ t: 'join_res', to: pid, ok: false, msg: nm(g) + ' is full (' + CONFIG.maxMembersPerGroup + '/' + CONFIG.maxMembersPerGroup + ' members).' });
             return;
         }
         roster[g].push({ id: pid, name: name, lastSeen: Date.now(), peerId: m._peerId || '' });
         var ps = publicState();
-        reply({ t: 'join_res', to: pid, ok: true, s: ps });
+        respond({ t: 'join_res', to: pid, ok: true, s: ps });
         broadcast();
         renderSetupSafe();
     }
@@ -365,6 +399,27 @@
         render();
     }
 
+    function updateNetBadgeInPlace() {
+        var el = document.querySelector('.top .net-pill');
+        if (!el) return false;
+        var html = netBadgeHtml();
+        if (!html) return false;
+        var tmp = document.createElement('div');
+        tmp.innerHTML = html;
+        if (tmp.firstChild) el.replaceWith(tmp.firstChild);
+        return true;
+    }
+
+    function safeRenderStatus() {
+        var actEl = document.activeElement;
+        if (actEl && actEl.matches && actEl.matches('input,textarea,select')) {
+            updateNetBadgeInPlace();
+            if (role === 'player' && !joined) updateJoinButtonsInPlace();
+            return;
+        }
+        render();
+    }
+
     function onHostMsg(m, reply) {
         if (!m || role !== 'host' || !hostAuthed) return;
         if (m.t === 'ping_hello') {
@@ -387,11 +442,14 @@
         if (m.t === 'hello') {
             if (Array.isArray(m.names)) lobbyNames = m.names;
             if (Array.isArray(m.counts)) lobbyCounts = m.counts;
-            if (!joined && !updateJoinButtonsInPlace()) render();
+            if (!joined && !updateJoinButtonsInPlace()) safeRenderStatus();
         } else if (m.t === 'join_res') {
             if (m.to && m.to !== myPlayerId) return;
+            if (m.joinId && currentJoinId && m.joinId !== currentJoinId) return;
+            if (joined && m.ok) return;
             clearTimeout(joinTimer);
             joinBusy = false;
+            pendingJoin = false;
             if (m.ok) {
                 joined = true;
                 joinErr = '';
@@ -411,6 +469,7 @@
         } else if (m.t === 'kicked') {
             if (m.to && m.to !== myPlayerId) return;
             joined = false;
+            pendingJoin = false;
             joinErr = 'You were removed from the group by the host.';
             sess.del('ff5.player');
             render();
@@ -422,7 +481,7 @@
                     state = m.s;
                     afterState();
                 } else if (!joined && !updateJoinButtonsInPlace()) {
-                    render();
+                    safeRenderStatus();
                 }
             }
         }
@@ -452,12 +511,83 @@
         } catch (err) { }
     });
 
+    function startMqtt() {
+        if (typeof mqtt === 'undefined' || mqttClient) return;
+        if (role === 'host' && !hostAuthed) return;
+        var url = MQTT_BROKERS[mqttIdx % MQTT_BROKERS.length];
+        try {
+            mqttClient = mqtt.connect(url, {
+                clientId: 'ff5-' + (role === 'host' ? 'h-' : 'p-') + uid(),
+                clean: true,
+                reconnectPeriod: 3000,
+                connectTimeout: 6000,
+                keepalive: 25
+            });
+        } catch (e) {
+            mqttClient = null;
+            return;
+        }
+        clearTimeout(mqttFailTimer);
+        mqttFailTimer = setTimeout(function () {
+            if (!mqttReady && mqttClient) {
+                try { mqttClient.end(true); } catch (e) { }
+                mqttClient = null;
+                mqttIdx = (mqttIdx + 1) % MQTT_BROKERS.length;
+                startMqtt();
+            }
+        }, 7000);
+
+        mqttClient.on('connect', function () {
+            clearTimeout(mqttFailTimer);
+            mqttReady = true;
+            if (role === 'host') {
+                mqttClient.subscribe(T_TOHOST);
+                mqttPublish(T_BCAST, { t: 'hello', names: state.names, counts: memberCounts() });
+                mqttPublish(T_BCAST, { t: 'state', s: publicState() });
+            } else if (role === 'player') {
+                mqttClient.subscribe(T_BCAST);
+                mqttClient.subscribe(T_TOPLAYER + myPlayerId);
+                mqttPublish(T_TOHOST, { t: 'ping_hello', playerId: myPlayerId });
+                if ((pendingJoin || (savedPlayer && !joined)) && me >= 0 && myName && myPin) {
+                    flushJoin();
+                }
+            }
+            safeRenderStatus();
+        });
+
+        mqttClient.on('message', function (topic, payload) {
+            var data;
+            try { data = JSON.parse(payload.toString()); } catch (e) { return; }
+            if (role === 'host' && topic === T_TOHOST) {
+                onHostMsg(data, function (res) {
+                    var target = res.to || (data && data.playerId) || '';
+                    if (target) mqttPublish(T_TOPLAYER + target, res);
+                });
+            } else if (role === 'player') {
+                onPlayerMsg(data);
+            }
+        });
+
+        mqttClient.on('close', function () {
+            mqttReady = false;
+            safeRenderStatus();
+        });
+        mqttClient.on('offline', function () {
+            mqttReady = false;
+            safeRenderStatus();
+        });
+        mqttClient.on('error', function () {
+            mqttReady = false;
+        });
+    }
+
     var peerCfg = {
         debug: 1,
         config: {
             iceServers: [
                 { urls: 'stun:stun.l.google.com:19302' },
-                { urls: 'stun:stun1.l.google.com:19302' }
+                { urls: 'stun:stun1.l.google.com:19302' },
+                { urls: 'stun:stun2.l.google.com:19302' }
             ]
         }
     };
@@ -474,7 +604,7 @@
         peer.on('open', function () {
             peerReady = true;
             peerErrText = '';
-            render();
+            safeRenderStatus();
         });
         peer.on('connection', function (conn) {
             hostConns[conn.peer] = conn;
@@ -503,44 +633,63 @@
             try { peer.reconnect(); } catch (e) { }
         });
         peer.on('error', function (err) {
-            if (err && err.type === 'unavailable-id') {
-                peerReady = false;
-                peerErrText = 'Reconnecting room...';
+            peerReady = false;
+            if (err && (err.type === 'unavailable-id' || err.type === 'network' || err.type === 'server-error' || err.type === 'socket-error')) {
+                peerErrText = 'Reconnecting...';
                 try { peer.destroy(); } catch (e) { }
                 peer = null;
                 clearTimeout(hostRetryTimer);
-                hostRetryTimer = setTimeout(initHostPeer, 2500);
-                render();
+                hostRetryTimer = setTimeout(initHostPeer, 3000);
+                safeRenderStatus();
             } else {
                 peerErrText = err ? err.type : 'Sync error';
-                render();
+                safeRenderStatus();
             }
         });
     }
 
     var playerRetryTimer = null;
+    var playerConnTimeout = null;
     function connectPlayerToHost() {
         if (role !== 'player' || !peer || !peerReady) return;
         if (playerConn && playerConn.open) return;
+        if (playerConn) {
+            try { playerConn.close(); } catch (e) { }
+            playerConn = null;
+        }
+        clearTimeout(playerConnTimeout);
         try {
             var c = peer.connect(HOST_PEER_ID, { reliable: true });
             playerConn = c;
-            c.on('open', function () {
-                peerErrText = '';
-                if (savedPlayer && !joined && me >= 0 && myName && myPin) {
-                    submitJoin();
+            playerConnTimeout = setTimeout(function () {
+                if (playerConn === c && !c.open) {
+                    try { c.close(); } catch (e) { }
+                    playerConn = null;
+                    clearTimeout(playerRetryTimer);
+                    playerRetryTimer = setTimeout(connectPlayerToHost, 2500);
                 }
-                render();
+            }, 5000);
+            c.on('open', function () {
+                clearTimeout(playerConnTimeout);
+                peerErrText = '';
+                if ((pendingJoin || (savedPlayer && !joined)) && me >= 0 && myName && myPin) {
+                    flushJoin();
+                }
+                safeRenderStatus();
             });
             c.on('data', function (msg) { onPlayerMsg(msg); });
             c.on('close', function () {
+                clearTimeout(playerConnTimeout);
                 if (playerConn === c) playerConn = null;
                 clearTimeout(playerRetryTimer);
                 playerRetryTimer = setTimeout(connectPlayerToHost, 2500);
-                render();
+                safeRenderStatus();
             });
             c.on('error', function () {
+                clearTimeout(playerConnTimeout);
                 if (playerConn === c) playerConn = null;
+                clearTimeout(playerRetryTimer);
+                playerRetryTimer = setTimeout(connectPlayerToHost, 2500);
             });
         } catch (e) { }
     }
@@ -555,17 +704,25 @@
         peer.on('open', function () {
             peerReady = true;
             connectPlayerToHost();
-            render();
+            safeRenderStatus();
         });
         peer.on('disconnected', function () {
+            peerReady = false;
             try { peer.reconnect(); } catch (e) { }
         });
         peer.on('error', function (err) {
-            if (err && err.type === 'peer-unavailable') {
+            var t = err ? err.type : '';
+            if (t === 'peer-unavailable') {
                 peerErrText = 'Waiting for host';
                 clearTimeout(playerRetryTimer);
                 playerRetryTimer = setTimeout(connectPlayerToHost, 2500);
-                render();
+                safeRenderStatus();
+            } else if (t === 'network' || t === 'server-error' || t === 'socket-error' || t === 'webrtc') {
+                peerReady = false;
+                try { peer.destroy(); } catch (e) { }
+                peer = null;
+                clearTimeout(playerRetryTimer);
+                playerRetryTimer = setTimeout(initPlayerPeer, 3000);
             }
         });
     }
@@ -574,6 +731,7 @@
         if (role === 'player' && joined) {
             sendToHost({ t: 'leave', playerId: myPlayerId }, '');
         }
+        if (mqttClient) { try { mqttClient.end(true); } catch (e) { } }
         if (peer) { try { peer.destroy(); } catch (e) { } }
     });
 
@@ -899,6 +1057,13 @@
     }
 
     /* ---------------- player join action ---------------- */
+    function flushJoin() {
+        if (!pendingJoin && !(savedPlayer && !joined)) return;
+        if (me < 0 || me >= N || !myName.trim() || !myPin.trim()) return;
+        if (!currentJoinId) currentJoinId = uid();
+        sendToHost({ t: 'join', id: currentJoinId, g: me, name: myName.trim().slice(0, 24), pin: myPin.trim(), playerId: myPlayerId }, JOIN);
+    }
+
     function submitJoin() {
         if (me < 0 || me >= N) { joinErr = 'Please select your group.'; render(); return; }
         myName = myName.trim().slice(0, 24);
@@ -906,17 +1071,25 @@
         if (!myName) { joinErr = 'Please enter your name.'; render(); return; }
         if (!myPin) { joinErr = 'Please enter the PIN from your group leader.'; render(); return; }
         joinBusy = true;
+        pendingJoin = true;
+        currentJoinId = uid();
         joinErr = '';
         render();
-        sendToHost({ t: 'join', g: me, name: myName, pin: myPin, playerId: myPlayerId }, JOIN);
+        if (!mqttReady) startMqtt();
+        if (!(playerConn && playerConn.open)) {
+            if (!peer) initPlayerPeer();
+            else if (peerReady) connectPlayerToHost();
+        }
+        flushJoin();
         clearTimeout(joinTimer);
         joinTimer = setTimeout(function () {
             if (!joined && joinBusy) {
                 joinBusy = false;
-                joinErr = 'Could not reach the host yet. Make sure the host has opened the Host screen.';
+                pendingJoin = false;
+                joinErr = 'Could not reach the host yet. Make sure the host is online on the same link, then tap Join Game again.';
                 render();
             }
-        }, 4500);
+        }, 10000);
     }
 
     /* ---------------- rendering ---------------- */
@@ -925,13 +1098,13 @@
 
     function netBadgeHtml() {
         if (role === 'host' && hostAuthed) {
-            if (peerReady) return '<span class="net-pill ok">Room online</span>';
+            if (mqttReady || peerReady) return '<span class="net-pill ok">Room online</span>';
             if (peerErrText) return '<span class="net-pill warn">' + esc(peerErrText) + '</span>';
             return '<span class="net-pill">Connecting...</span>';
         }
         if (role === 'player') {
-            if (playerConn && playerConn.open) return '<span class="net-pill ok">Connected</span>';
-            if (bc) return '<span class="net-pill warn">' + esc(peerErrText || 'Connecting...') + '</span>';
+            if (mqttReady || (playerConn && playerConn.open)) return '<span class="net-pill ok">Connected</span>';
+            return '<span class="net-pill warn">' + esc(peerErrText || 'Connecting...') + '</span>';
         }
         return '';
     }
@@ -1331,6 +1504,7 @@
                 hostAuthed = true;
                 hostAuthErr = '';
                 sess.set('ff5.hostAuth', '1');
+                startMqtt();
                 initHostPeer();
                 broadcast();
                 render();
@@ -1411,13 +1585,14 @@
         updateTimerDom();
         if (role === 'host' && hostAuthed && tickCount % 5 === 0) updateConn();
         if (role === 'host' && hostAuthed && tickCount % 25 === 0) pruneRoster();
-        if (role === 'player' && joined && tickCount % 25 === 1) {
+        if (role === 'player' && joined && tickCount % 20 === 1) {
             sendToHost({ t: 'hb', g: me, playerId: myPlayerId }, '');
             store.set('ff5.hb.' + me, String(Date.now()));
         }
     }, 200);
 
     if (role === 'host' && hostAuthed) {
+        startMqtt();
         initHostPeer();
         broadcast();
     } else if (role === 'player') {
@@ -1427,6 +1602,7 @@
             if (cached && Array.isArray(cached.counts)) lobbyCounts = cached.counts;
         } catch (e) { }
         if (bc) bc.postMessage({ t: 'ping_hello' });
+        startMqtt();
         initPlayerPeer();
         if (savedPlayer && !joined && me >= 0 && myName && myPin && bc) {
             setTimeout(function () { if (!joined && !joinBusy) submitJoin(); }, 250);
