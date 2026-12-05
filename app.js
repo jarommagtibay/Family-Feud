@@ -116,7 +116,8 @@
             scores: [0, 0, 0, 0, 0], roundPts: [0, 0, 0, 0, 0],
             revealed: [], revealedBy: [], strikes: [0, 0, 0, 0, 0],
             turn: null, turnPlayer: '', failer: null, stealFailed: [], steal: false,
-            timerEnd: 0, timerTotal: 0, finalShown: 0, ev: null
+            timerEnd: 0, timerTotal: 0, timerPaused: false, timerRemain: 0, timerExpired: false,
+            finalShown: 0, ev: null
         };
     }
     var state = newState();
@@ -131,7 +132,7 @@
                     state.ev = null;
                     if (typeof state.turnPlayer !== 'string') state.turnPlayer = '';
                     if (!Array.isArray(state.counts)) state.counts = [0, 0, 0, 0, 0];
-                    if (state.timerEnd) state.timerEnd = Date.now() + state.timerTotal * 1000;
+                    if (state.timerEnd && !state.timerPaused) state.timerEnd = Date.now() + state.timerTotal * 1000;
                 }
             } catch (e) { }
         })();
@@ -589,7 +590,34 @@
     }
 
     /* ---------------- game logic (host only) ---------------- */
-    function startTimer(sec) { state.timerTotal = sec; state.timerEnd = Date.now() + sec * 1000; }
+    function startTimer(sec) {
+        state.timerTotal = sec;
+        state.timerEnd = Date.now() + sec * 1000;
+        state.timerPaused = false;
+        state.timerRemain = 0;
+        state.timerExpired = false;
+    }
+    function stopTimerVars() {
+        state.timerEnd = 0;
+        state.timerPaused = false;
+        state.timerRemain = 0;
+        state.timerExpired = false;
+    }
+    function toggleTimer() {
+        if (role !== 'host' || (state.stage !== 'answer' && state.stage !== 'steal')) return;
+        if (state.timerExpired) return;
+        if (state.timerPaused) {
+            state.timerEnd = Date.now() + Math.max(1000, state.timerRemain || state.timerTotal * 1000);
+            state.timerPaused = false;
+            state.timerRemain = 0;
+            commit(null);
+        } else if (state.timerEnd) {
+            state.timerRemain = Math.max(0, state.timerEnd - Date.now());
+            state.timerEnd = 0;
+            state.timerPaused = true;
+            commit(null);
+        }
+    }
 
     function startPart(i) {
         if (i >= PARTS.length) i = PARTS.length - 1;
@@ -599,7 +627,7 @@
         state.roundPts = [0, 0, 0, 0, 0];
         state.strikes = [0, 0, 0, 0, 0];
         state.turn = null; state.turnPlayer = ''; state.failer = null; state.stealFailed = []; state.steal = false;
-        state.timerEnd = 0; state.finalShown = 0;
+        stopTimerVars(); state.finalShown = 0;
         if (p.kind === 'round') {
             state.revealed = p.answers.map(function () { return false; });
             state.revealedBy = p.answers.map(function () { return -1; });
@@ -611,7 +639,7 @@
     function endRound() {
         state.revealed = state.revealed.map(function () { return true; });
         state.stage = 'roundEnd';
-        state.turn = null; state.turnPlayer = ''; state.steal = false; state.timerEnd = 0;
+        state.turn = null; state.turnPlayer = ''; state.steal = false; stopTimerVars();
     }
 
     function startTurn(g) {
@@ -646,11 +674,11 @@
         if (state.stage === 'buzz') {
             state.steal = false; state.stage = 'answer';
             startTimer(CONFIG.answerSeconds);
-            commit({ kind: 'buzz', g: g, text: nm(g) + (who ? ' â€” ' + who : '') + ' buzzed first!' });
+            commit({ kind: 'buzz', g: g, text: nm(g) + (who ? ' \u2014 ' + who : '') + ' buzzed first!' });
         } else {
             state.steal = true; state.stage = 'answer';
             startTimer(CONFIG.stealAnswerSeconds);
-            commit({ kind: 'steal', g: g, text: nm(g) + (who ? ' â€” ' + who : '') + ' is stealing!' });
+            commit({ kind: 'steal', g: g, text: nm(g) + (who ? ' \u2014 ' + who : '') + ' is stealing!' });
         }
     }
 
@@ -666,7 +694,7 @@
         state.revealedBy[i] = g;
         var text = nm(g) + ' +' + pts + '!';
         if (state.revealed.every(Boolean)) {
-            state.stage = 'roundEnd'; state.turn = null; state.turnPlayer = ''; state.timerEnd = 0; state.steal = false;
+            state.stage = 'roundEnd'; state.turn = null; state.turnPlayer = ''; stopTimerVars(); state.steal = false;
         } else {
             var from = state.steal ? state.failer : g;
             state.stealFailed = [];
@@ -675,47 +703,51 @@
         commit({ kind: 'correct', g: g, text: text });
     }
 
-    function markWrong(timedOut) {
+    function markWrong() {
         if (role !== 'host' || state.stage !== 'answer') return;
         snap();
         var g = state.turn;
         var whoLabel = nm(g) + (state.turnPlayer ? ' (' + state.turnPlayer + ')' : '');
         state.strikes[g] += 1;
         state.turnPlayer = '';
-        var text = whoLabel + (timedOut ? ' ran out of time.' : ' missed.');
+        stopTimerVars();
         if (!state.steal) {
             state.failer = g;
             state.stealFailed = [];
-            openSteal();
-            if (state.stage === 'steal') text += ' Steal is open!';
         } else {
             state.stealFailed.push(g);
             state.steal = false;
-            if (stealEligible().length) openSteal(); else resumeAfterSteal();
         }
-        commit({ kind: 'wrong', g: g, text: text });
+        state.turn = null;
+        state.stage = 'postWrong';
+        commit({ kind: 'wrong', g: g, text: 'Wrong! ' + whoLabel + ' gets an \u2715!' });
     }
 
     function onTimerEnd() {
         state.timerEnd = 0;
         if (state.stage === 'answer') {
-            markWrong(true);
+            state.timerPaused = false;
+            state.timerRemain = 0;
+            state.timerExpired = true;
+            commit({ kind: 'wrong', g: state.turn, text: "Time's up! Tap an answer tile or click Wrong." });
         } else if (state.stage === 'steal') {
             snap();
+            stopTimerVars();
             resumeAfterSteal();
             commit({ kind: 'info', text: 'Nobody stole. The turn moves on.' });
         }
     }
 
     function skipSteal() {
-        if (state.stage !== 'steal') return;
+        if (state.stage !== 'steal' && state.stage !== 'postWrong') return;
         snap();
+        stopTimerVars();
         resumeAfterSteal();
-        commit({ kind: 'info', text: 'Steal skipped.' });
+        commit({ kind: 'info', text: state.stage === 'roundEnd' ? 'Round over!' : 'Turn moves on.' });
     }
 
     function endRoundNow() {
-        if (['question', 'buzz', 'answer', 'steal'].indexOf(state.stage) < 0) return;
+        if (['question', 'buzz', 'answer', 'postWrong', 'steal'].indexOf(state.stage) < 0) return;
         snap();
         endRound();
         commit({ kind: 'info', text: 'Round over!' });
@@ -733,6 +765,15 @@
             commit(null);
         } else if (s.stage === 'question') {
             snap(); s.stage = 'buzz'; commit({ kind: 'open', text: 'Buzzers open!' });
+        } else if (s.stage === 'postWrong') {
+            snap();
+            if (stealEligible().length > 0) {
+                openSteal();
+                commit({ kind: 'open', text: 'Steal buzzers open!' });
+            } else {
+                resumeAfterSteal();
+                commit({ kind: 'info', text: s.stage === 'roundEnd' ? 'Round over!' : 'Next turn!' });
+            }
         } else if (s.stage === 'roundEnd') {
             snap(); startPart(s.part + 1); commit(null);
         } else if (s.stage === 'final' && s.finalShown < N) {
@@ -746,6 +787,10 @@
         if (s.stage === 'lobby') return 'Start game';
         if (s.stage === 'explain') return p.kind === 'round' ? 'Show the question' : (p.kind === 'final' ? 'Show standings' : 'Continue');
         if (s.stage === 'question') return 'Open buzzers';
+        if (s.stage === 'postWrong') {
+            if (stealEligible().length > 0) return 'Open Steal';
+            return nextAlive(s.failer) == null ? 'End round' : 'Next turn';
+        }
         if (s.stage === 'roundEnd') return PARTS[s.part + 1] && PARTS[s.part + 1].kind === 'final' ? 'Go to final tally' : 'Next part';
         if (s.stage === 'final' && s.finalShown < N) return 'Reveal next place';
         return '';
@@ -774,7 +819,7 @@
     }
 
     function adjustStrike(g, d) {
-        if (role !== 'host' || ['question', 'buzz', 'answer', 'steal', 'roundEnd'].indexOf(state.stage) < 0) return;
+        if (role !== 'host' || ['question', 'buzz', 'answer', 'postWrong', 'steal', 'roundEnd'].indexOf(state.stage) < 0) return;
         var next = Math.max(0, Math.min(CONFIG.maxStrikes, state.strikes[g] + d));
         if (next === state.strikes[g]) return;
         snap();
@@ -783,17 +828,18 @@
             var msg = nm(g) + ' violation! Strike ' + next + '/' + CONFIG.maxStrikes + '.';
             if (state.stage === 'answer' && state.turn === g) {
                 state.turnPlayer = '';
+                stopTimerVars();
                 if (!state.steal) {
                     state.failer = g;
                     state.stealFailed = [];
-                    openSteal();
-                    if (state.stage === 'steal') msg += ' Steal is open!';
                 } else {
                     state.stealFailed.push(g);
                     state.steal = false;
-                    if (stealEligible().length) openSteal(); else resumeAfterSteal();
                 }
+                state.turn = null;
+                state.stage = 'postWrong';
             } else if (state.stage === 'steal' && stealEligible().length === 0) {
+                stopTimerVars();
                 resumeAfterSteal();
             } else if (state.stage !== 'roundEnd' && nextAlive(0) == null) {
                 endRound();
@@ -1021,8 +1067,16 @@
         } else if (s.stage === 'answer') {
             gc = COLORS[s.turn];
             var whoHtml = '<span class="who-badge" style="--gc:' + gc + '">' + esc(nm(s.turn)) + (s.turnPlayer ? ' \u2014 ' + esc(s.turnPlayer) : '') + '</span>';
-            body = whoHtml + (s.steal ? ' is stealing! Answer on Google Meet!' : ' is answering! Answer on Google Meet!');
+            if (s.timerExpired) body = whoHtml + " \u2014 Time's up! Reveal answer or mark Wrong.";
+            else if (s.timerPaused) body = whoHtml + ' \u2014 Timer stopped. Reveal answer or mark Wrong.';
+            else body = whoHtml + (s.steal ? ' is stealing! Answer on Google Meet!' : ' is answering! Answer on Google Meet!');
             timer = true;
+        } else if (s.stage === 'postWrong') {
+            if (stealEligible().length > 0) {
+                body = role === 'host' ? 'Wrong! Click "Open Steal" to activate steal buzzers.' : 'Wrong answer! Waiting for the host to open steal...';
+            } else {
+                body = role === 'host' ? 'Wrong! No groups left to steal.' : 'Wrong answer! Waiting for the host...';
+            }
         } else if (s.stage === 'steal') {
             body = 'Steal! Groups that have not missed can buzz in.';
             timer = true;
@@ -1059,7 +1113,7 @@
     function lanes() {
         var s = state;
         if (s.stage === 'lobby' || s.stage === 'final') return '';
-        var inRound = ['question', 'buzz', 'answer', 'steal', 'roundEnd'].indexOf(s.stage) >= 0;
+        var inRound = ['question', 'buzz', 'answer', 'postWrong', 'steal', 'roundEnd'].indexOf(s.stage) >= 0;
         return '<section class="lanes">' + allGroups().map(function (g) {
             var cls = 'lane';
             var chip = '';
@@ -1069,6 +1123,9 @@
                 chip = (s.steal ? 'Stealing' : 'Answering') + (s.turnPlayer ? ': ' + s.turnPlayer : '');
             }
             if (s.stage === 'buzz' && alive(g)) chip = 'Ready';
+            if (s.stage === 'postWrong' && alive(g)) {
+                chip = (g === s.failer || s.stealFailed.indexOf(g) >= 0) ? 'Missed' : 'Ready to steal';
+            }
             if (s.stage === 'steal') {
                 if (stealEligible().indexOf(g) >= 0) { cls += ' cansteal'; chip = 'Can steal'; }
                 else if (alive(g)) chip = 'Missed';
@@ -1095,9 +1152,12 @@
         var s = state, h = '<section class="dock">';
         var pl = primaryLabel();
         if (pl && !(s.stage === 'lobby' && setupOpen)) h += '<button class="btn primary" data-act="primary">' + pl + '<kbd>Space</kbd></button>';
-        if (s.stage === 'answer') h += '<button class="btn danger" data-act="wrong">Wrong or no answer<kbd>X</kbd></button>';
-        if (s.stage === 'steal') h += '<button class="btn" data-act="skipsteal">Skip steal</button>';
-        if (['question', 'buzz', 'answer', 'steal'].indexOf(s.stage) >= 0) h += '<button class="btn" data-act="endround">End round</button>';
+        if (s.stage === 'answer' || s.stage === 'steal') {
+            h += '<button class="btn" data-act="toggletimer"' + (s.timerExpired ? ' disabled' : '') + '>' + (s.timerPaused ? 'Resume timer' : 'Stop timer') + '<kbd>T</kbd></button>';
+        }
+        if (s.stage === 'answer') h += '<button class="btn danger" data-act="wrong">Wrong<kbd>X</kbd></button>';
+        if (s.stage === 'steal' || (s.stage === 'postWrong' && stealEligible().length > 0)) h += '<button class="btn" data-act="skipsteal">Skip steal</button>';
+        if (['question', 'buzz', 'answer', 'postWrong', 'steal'].indexOf(s.stage) >= 0) h += '<button class="btn" data-act="endround">End round</button>';
         if (s.stage === 'lobby') h += '<button class="btn" data-act="setup">' + (setupOpen ? 'Back to rules' : 'Edit names &amp; PINs') + '<kbd>S</kbd></button>';
         if (!setupOpen) h += '<button class="btn" data-act="undo">Undo<kbd>Z</kbd></button>';
         h += '<span class="sep"></span>';
@@ -1116,7 +1176,7 @@
             }).join('');
             h += '<span class="sep"></span>';
         }
-        if (['question', 'buzz', 'answer', 'steal', 'roundEnd'].indexOf(s.stage) >= 0) {
+        if (['question', 'buzz', 'answer', 'postWrong', 'steal', 'roundEnd'].indexOf(s.stage) >= 0) {
             h += '<span class="lbl">Violation / Strike (\u2715):</span>' + allGroups().map(function (g) {
                 return '<span class="adj" style="--gc:' + COLORS[g] + '"><b>' + (g + 1) + '</b>' +
                     '<button class="btn small ghost" data-act="strike" data-g="' + g + '" data-d="-1" aria-label="Remove strike for group ' + (g + 1) + '"' + (s.strikes[g] <= 0 ? ' disabled' : '') + '>\u2212\u2715</button>' +
@@ -1149,6 +1209,9 @@
             } else {
                 label = nm(s.turn) + (s.turnPlayer ? ' (' + s.turnPlayer + ')' : '') + ' is answering';
             }
+        } else if (s.stage === 'postWrong') {
+            label = 'Wrong answer!';
+            sub = stealEligible().length > 0 ? 'Waiting for the host to open steal...' : 'Waiting for the host...';
         } else if (s.stage === 'question') { label = 'Buzzers locked'; sub = 'Wait for the host to open them.'; }
         else if (s.stage === 'roundEnd') { label = 'Round over'; }
         else if (s.stage === 'final') { label = 'Final tally'; }
@@ -1190,11 +1253,15 @@
     function updateTimerDom() {
         var f = document.getElementById('tfill'), t = document.getElementById('tsecs'), box = document.getElementById('timer');
         if (!f || !t) return;
-        var remain = state.timerEnd ? Math.max(0, (state.timerEnd - Date.now()) / 1000) : 0;
+        var remain = 0;
+        if (state.timerPaused) remain = Math.max(0, (state.timerRemain || 0) / 1000);
+        else if (state.timerEnd) remain = Math.max(0, (state.timerEnd - Date.now()) / 1000);
         var pct = state.timerTotal ? remain / state.timerTotal : 0;
         f.style.width = (pct * 100) + '%';
-        t.textContent = state.timerEnd ? Math.ceil(remain) : '';
-        if (box) box.classList.toggle('low', remain <= 5);
+        if (state.timerExpired) t.textContent = "Time's up!";
+        else if (state.timerPaused) t.textContent = Math.ceil(remain) + ' (stopped)';
+        else t.textContent = state.timerEnd ? Math.ceil(remain) : '';
+        if (box) box.classList.toggle('low', state.timerExpired || (!state.timerPaused && remain <= 5 && state.timerEnd > 0));
     }
 
     function updateConn() {
@@ -1237,8 +1304,9 @@
         else if (a === 'kick') kickMember(d.pid);
         else if (a === 'key') { keyOn = !keyOn; render(); }
         else if (a === 'primary') primary();
+        else if (a === 'toggletimer') toggleTimer();
         else if (a === 'correct') markCorrect(Number(d.i));
-        else if (a === 'wrong') markWrong(false);
+        else if (a === 'wrong') markWrong();
         else if (a === 'skipsteal') skipSteal();
         else if (a === 'endround') endRoundNow();
         else if (a === 'undo') undo();
@@ -1327,7 +1395,8 @@
         if (setupOpen) return;
         if (k === ' ' || k === 'enter') { e.preventDefault(); if (!e.repeat) primary(); }
         else if (k >= '1' && k <= '5') handleBuzz(Number(k) - 1, '');
-        else if (k === 'x') markWrong(false);
+        else if (k === 't') toggleTimer();
+        else if (k === 'x') markWrong();
         else if (k === 'z') undo();
         else if (k === 'k') act('key', {});
         else if (k === 'c') act('dock', {});
@@ -1338,7 +1407,7 @@
     var tickCount = 0;
     setInterval(function () {
         tickCount++;
-        if (role === 'host' && hostAuthed && !pendingResume && state.timerEnd && Date.now() >= state.timerEnd) onTimerEnd();
+        if (role === 'host' && hostAuthed && !pendingResume && !state.timerPaused && state.timerEnd && Date.now() >= state.timerEnd) onTimerEnd();
         updateTimerDom();
         if (role === 'host' && hostAuthed && tickCount % 5 === 0) updateConn();
         if (role === 'host' && hostAuthed && tickCount % 25 === 0) pruneRoster();
