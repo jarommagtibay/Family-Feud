@@ -19,7 +19,7 @@ window.FF_DATA = (function () {
     /* Rules shown on the starting screen (title, text). */
     var RULES = [
         ['Question and buzzer', 'The host reads a survey question and opens the buzzers. The fastest member to buzz answers first for their group. No early buzzing.'],
-        ['Turns go in a circle', 'After the first answer, turns rotate in order. If Group 3 starts, it goes 3, 4, 5, 1, 2, then back to 3. You get ' + CONFIG.answerSeconds + ' seconds on your turn.'],
+        ['Buzzers reopen each turn', 'After every right answer (or after a steal), the buzzers reopen so any active group can buzz in next. You get ' + CONFIG.answerSeconds + ' seconds on your turn.'],
         ['Score points', 'A correct answer flips a tile and earns its points for your group. Answer on Google Meet, and the host flips the tile.'],
         ['Watch your strikes', 'A wrong answer or running out of time is an X. ' + CONFIG.maxStrikes + ' strikes and your group sits out the rest of that round.'],
         ['Steal!', 'When a group misses, it gets an X and the other groups have ' + CONFIG.stealWindowSeconds + ' seconds to buzz in. The fastest buzzer gets ' + CONFIG.stealAnswerSeconds + ' seconds to answer. A wrong steal is an X too.'],

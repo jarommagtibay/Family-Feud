@@ -642,18 +642,19 @@
         state.turn = null; state.turnPlayer = ''; state.steal = false; stopTimerVars();
     }
 
-    function startTurn(g) {
-        if (g == null) { endRound(); return; }
-        state.stage = 'answer';
-        state.turn = g;
+    function reopenBuzzers() {
+        if (nextAlive(0) == null) { endRound(); return; }
+        state.stage = 'buzz';
+        state.turn = null;
         state.turnPlayer = '';
+        state.failer = null;
+        state.stealFailed = [];
         state.steal = false;
-        startTimer(CONFIG.answerSeconds);
+        stopTimerVars();
     }
 
     function resumeAfterSteal() {
-        state.stealFailed = [];
-        startTurn(nextAlive(state.failer));
+        reopenBuzzers();
     }
 
     function openSteal() {
@@ -696,9 +697,8 @@
         if (state.revealed.every(Boolean)) {
             state.stage = 'roundEnd'; state.turn = null; state.turnPlayer = ''; stopTimerVars(); state.steal = false;
         } else {
-            var from = state.steal ? state.failer : g;
-            state.stealFailed = [];
-            startTurn(nextAlive(from));
+            reopenBuzzers();
+            if (state.stage === 'buzz') text += ' Buzzers open!';
         }
         commit({ kind: 'correct', g: g, text: text });
     }
@@ -734,7 +734,7 @@
             snap();
             stopTimerVars();
             resumeAfterSteal();
-            commit({ kind: 'info', text: 'Nobody stole. The turn moves on.' });
+            commit({ kind: 'info', text: state.stage === 'roundEnd' ? 'Round over!' : 'Nobody stole. Buzzers are open!' });
         }
     }
 
@@ -743,7 +743,7 @@
         snap();
         stopTimerVars();
         resumeAfterSteal();
-        commit({ kind: 'info', text: state.stage === 'roundEnd' ? 'Round over!' : 'Turn moves on.' });
+        commit({ kind: 'info', text: state.stage === 'roundEnd' ? 'Round over!' : 'Buzzers reopened!' });
     }
 
     function endRoundNow() {
@@ -772,7 +772,7 @@
                 commit({ kind: 'open', text: 'Steal buzzers open!' });
             } else {
                 resumeAfterSteal();
-                commit({ kind: 'info', text: s.stage === 'roundEnd' ? 'Round over!' : 'Next turn!' });
+                commit({ kind: 'info', text: s.stage === 'roundEnd' ? 'Round over!' : 'Buzzers reopened!' });
             }
         } else if (s.stage === 'roundEnd') {
             snap(); startPart(s.part + 1); commit(null);
@@ -789,7 +789,7 @@
         if (s.stage === 'question') return 'Open buzzers';
         if (s.stage === 'postWrong') {
             if (stealEligible().length > 0) return 'Open Steal';
-            return nextAlive(s.failer) == null ? 'End round' : 'Next turn';
+            return nextAlive(0) == null ? 'End round' : 'Reopen buzzers';
         }
         if (s.stage === 'roundEnd') return PARTS[s.part + 1] && PARTS[s.part + 1].kind === 'final' ? 'Go to final tally' : 'Next part';
         if (s.stage === 'final' && s.finalShown < N) return 'Reveal next place';
